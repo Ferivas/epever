@@ -13,7 +13,7 @@ Two Python reader/sender scripts plus a systemd installer for EPEVER Modbus devi
 
 ## Config and startup guards
 
-- Canonical config is **`config_tb.json`**. Keys: `url`, `token`, `scan_interval_sec`, `cfg_retry_sec`, `device_type`, `serial_port`, `baudrate`, `slave_id`, `read_interval_sec`, `log_interval_min`. Missing keys are auto-added.
+- Canonical config is **`config_tb.json`**. Keys: `url`, `token`, `scan_interval_sec`, `cfg_retry_sec`, `device_type`, `serial_port`, `baudrate`, `slave_id`, `read_interval_sec`, `log_interval_min`, `timeout_sec`, `read_retries`, `read_retry_delay_sec`, `inter_read_delay_sec`. Missing keys are auto-added.
 - `device_type` accepts `tracer` (aliases `charger`) and `inverter` (aliases `ip4000`, `ip4000_plus`, `ip4000-plus`).
 - `slave_id: null` uses the profile default: **1** for Tracer, **3** for the IP4000-41-Plus. An explicit value overrides it.
 - Legacy `tb_config.json` is migrated to `config_tb.json` automatically; do not add new references to the old name.
@@ -25,7 +25,7 @@ Two Python reader/sender scripts plus a systemd installer for EPEVER Modbus devi
 ## Device profiles / registers
 
 - `tracer`: input registers `0x3100`, 16 regs. CSV schema is the original 14 columns; filenames stay `YYMM_IDMAC.csv` / `NO_YYMM_IDMAC.txt`.
-- `inverter`: input registers `0x3108` (11 regs), `0x3202` status, and discrete input `0x2000` overtemp. CSV schema is 20 columns; filenames are `YYMM_IDMAC_inverter.csv` / `NO_YYMM_IDMAC_inverter.txt`.
+- `inverter`: input registers `0x3108` (8 regs, DC/AC), `0x3111` (2 regs, temps), `0x3202` status, and discrete input `0x2000` overtemp. Do **not** read `0x3108` for 11 regs: it includes undocumented `0x3110` and may return illegal-address exceptions. CSV schema is 20 columns; filenames are `YYMM_IDMAC_inverter.csv` / `NO_YYMM_IDMAC_inverter.txt`.
 - Inverter fields: `dc_v`, `dc_i`, `dc_pwr`, `ac_v`, `ac_i`, `ac_pwr`, `dev_temp_c`, `hs_temp_c`, `status_raw`, `status_input`, `status_load`, `running`, `fault`, `overtemp`.
 - Inverter status fields are last-value per window; the other fields are averaged. The 32-bit powers use low/high register order (`(high << 16) | low`).
 - `Inversor.md` does not document SOC, kWh counters, or load-output registers, so the inverter profile has none. It is read-only: no coil or holding-register writes.
@@ -34,7 +34,7 @@ Two Python reader/sender scripts plus a systemd installer for EPEVER Modbus devi
 ## Environment quirks
 
 - Requires `pymodbus==2.5.3`. The code imports `pymodbus.client.sync.ModbusSerialClient` and calls `read_input_registers(..., unit=...)` / `read_discrete_inputs(..., unit=...)`; these API details differ in pymodbus 3.x, so do not "upgrade" the pin.
-- Both profiles use 115200 8N1 on `/dev/serial0` by default. The inverter factory slave ID is 3.
+- Both profiles use 115200 8N1 on `/dev/serial0` by default. The inverter factory slave ID is 3. Modbus reads use `timeout_sec`, `read_retries`, `read_retry_delay_sec`, and an inter-block delay; a failed block is logged with its address and exception code.
 - Device ID is the `eth0` MAC without colons; falls back to `UNKNOWNMAC`.
 - UART changes (`enable_uart=1`, removing `console=serial0`) need a reboot. The service user must be in `dialout`.
 - Changing `device_type`, port, or slave ID requires restarting `epever-modbus.service`.
@@ -49,5 +49,5 @@ Two Python reader/sender scripts plus a systemd installer for EPEVER Modbus devi
   ```
 - There is no test suite. Exercise pure functions (`parse_tracer`, `parse_inverter`, `parse_line`, `get_reader_config`) directly; the scripts only run `main()` under `if __name__ == "__main__"`.
 - Test `epevercsv_qod.py --check-config` with both profiles and `notb_to_tb.py --check-config` with placeholder/real cloud config.
-- `--read-once` is the fastest hardware check: it prints decoded inverter values without writing CSV files.
+- `--read-once` is the fastest hardware check: it prints decoded inverter values without writing CSV files. Add `--debug` to see pymodbus request/response frames and the specific failing block.
 - The monthly output is one CSV and one `NO_*.txt` per profile/MAC; `notb_to_tb.py` processes every `NO_*` file and selects the parser by column count.

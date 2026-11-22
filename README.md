@@ -147,7 +147,11 @@ nano ~/epever/config_tb.json
   "baudrate": 115200,
   "slave_id": null,
   "read_interval_sec": 5,
-  "log_interval_min": 5
+  "log_interval_min": 5,
+  "timeout_sec": 2.0,
+  "read_retries": 3,
+  "read_retry_delay_sec": 0.2,
+  "inter_read_delay_sec": 0.1
 }
 ```
 
@@ -387,7 +391,11 @@ Contenido inicial:
   "baudrate": 115200,
   "slave_id": null,
   "read_interval_sec": 5,
-  "log_interval_min": 5
+  "log_interval_min": 5,
+  "timeout_sec": 2.0,
+  "read_retries": 3,
+  "read_retry_delay_sec": 0.2,
+  "inter_read_delay_sec": 0.1
 }
 ```
 
@@ -429,7 +437,11 @@ Para usar el inversor en lugar del cargador solar, el archivo
   "baudrate": 115200,
   "slave_id": 3,
   "read_interval_sec": 5,
-  "log_interval_min": 5
+  "log_interval_min": 5,
+  "timeout_sec": 2.0,
+  "read_retries": 3,
+  "read_retry_delay_sec": 0.2,
+  "inter_read_delay_sec": 0.1
 }
 ```
 
@@ -469,8 +481,20 @@ Validar la configuración y hacer una lectura de prueba:
 
 ```bash
 ~/epever/venv/bin/python ~/epever/epevercsv_qod.py --check-config
-~/epever/venv/bin/python ~/epever/epevercsv_qod.py --read-once
+~/epever/venv/bin/python ~/epever/epevercsv_qod.py --read-once --debug
 ```
+
+La lectura del inversor se divide en bloques para no acceder a `0x3110`:
+
+- `0x3108`, 8 registros: tensión/corriente/potencia DC y AC.
+- `0x3111`, 2 registros: temperaturas.
+- `0x3202`, 1 registro: estado.
+- `0x2000`, 1 discrete input: sobretemperatura.
+
+Si aparece `AVISO: error leyendo Modbus`, el log indica el bloque y el código
+de error Modbus. Los parámetros `timeout_sec`, `read_retries`,
+`read_retry_delay_sec` e `inter_read_delay_sec` permiten ajustar el tiempo de
+respuesta y los reintentos.
 
 Reiniciar el servicio después de cambiar `device_type` o el ID de esclavo:
 

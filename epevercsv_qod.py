@@ -8,6 +8,7 @@ Perfil seleccionable mediante "device_type" en config_tb.json.
 
 import argparse
 import csv
+import logging
 import os
 import sys
 import time
@@ -96,21 +97,30 @@ def parse_tracer(regs):
     }
 
 
-def parse_inverter(regs, status, overtemp):
-    """Registros 0x3108-0x3112 del IP4000-41-Plus."""
-    if not regs or len(regs) < 11:
+def parse_inverter(power_regs, temp_regs, status, overtemp):
+    """Registros 0x3108-0x310F y 0x3111-0x3112 del IP4000-41-Plus.
+
+    Se leen en dos bloques para no incluir 0x3110, que no aparece documentado
+    en Inversor.md y puede provocar una excepción de dirección ilegal.
+    """
+    if not power_regs or len(power_regs) < 8:
         return None
 
     values = {
-        "dc_v": regs[0] / 100.0,
-        "dc_i": regs[1] / 100.0,
-        "dc_pwr": u32(regs[2], regs[3]) / 100.0,
-        "ac_v": regs[4] / 100.0,
-        "ac_i": regs[5] / 100.0,
-        "ac_pwr": u32(regs[6], regs[7]) / 100.0,
-        "dev_temp_c": s16(regs[9]) / 100.0,
-        "hs_temp_c": s16(regs[10]) / 100.0,
+        "dc_v": power_regs[0] / 100.0,
+        "dc_i": power_regs[1] / 100.0,
+        "dc_pwr": u32(power_regs[2], power_regs[3]) / 100.0,
+        "ac_v": power_regs[4] / 100.0,
+        "ac_i": power_regs[5] / 100.0,
+        "ac_pwr": u32(power_regs[6], power_regs[7]) / 100.0,
     }
+
+    if temp_regs and len(temp_regs) >= 2:
+        values["dev_temp_c"] = s16(temp_regs[0]) / 100.0
+        values["hs_temp_c"] = s16(temp_regs[1]) / 100.0
+    else:
+        values["dev_temp_c"] = None
+        values["hs_temp_c"] = None
 
     if status is None:
         values.update({
@@ -136,35 +146,97 @@ def parse_inverter(regs, status, overtemp):
 # -----------------------------
 # MODBUS
 # -----------------------------
-def read_input_block(client, address, count, slave_id):
-    rr = client.read_input_registers(address, count, unit=slave_id)
-    if rr.isError():
-        return None
-    return rr.registers
+def read_input_block(
+    client,
+    address,
+    count,
+    slave_id,
+    retries,
+    retry_delay_sec,
+    label,
+):
+    for attempt in range(1, retries + 1):
+        rr = client.read_input_registers(address, count, unit=slave_id)
+        if not rr.isError():
+            return rr.registers
+
+        print(
+            f"AVISO: fallo leyendo {label} (0x{address:04X}, "
+            f"intento {attempt}/{retries}): {rr}"
+        )
+        if attempt < retries:
+            time.sleep(retry_delay_sec)
+
+    return None
 
 
-def read_discrete_block(client, address, count, slave_id):
-    rr = client.read_discrete_inputs(address, count, unit=slave_id)
-    if rr.isError():
-        return None
-    return rr.bits
+def read_discrete_block(
+    client,
+    address,
+    count,
+    slave_id,
+    retries,
+    retry_delay_sec,
+    label,
+):
+    for attempt in range(1, retries + 1):
+        rr = client.read_discrete_inputs(address, count, unit=slave_id)
+        if not rr.isError():
+            return rr.bits
+
+        print(
+            f"AVISO: fallo leyendo {label} (0x{address:04X}, "
+            f"intento {attempt}/{retries}): {rr}"
+        )
+        if attempt < retries:
+            time.sleep(retry_delay_sec)
+
+    return None
 
 
 def read_sample(client, reader_cfg):
     device_type = reader_cfg["device_type"]
     slave_id = reader_cfg["slave_id"]
+    retries = reader_cfg["read_retries"]
+    retry_delay = reader_cfg["read_retry_delay_sec"]
+    inter_delay = reader_cfg["inter_read_delay_sec"]
 
     if device_type == "tracer":
-        regs = read_input_block(client, 0x3100, 16, slave_id)
+        regs = read_input_block(
+            client, 0x3100, 16, slave_id,
+            retries, retry_delay, "Tracer 0x3100",
+        )
         return parse_tracer(regs)
 
-    regs = read_input_block(client, 0x3108, 11, slave_id)
-    status_regs = read_input_block(client, 0x3202, 1, slave_id)
-    discrete = read_discrete_block(client, 0x2000, 1, slave_id)
+    # 0x3108-0x310F: DC y AC. No incluir 0x3110.
+    power_regs = read_input_block(
+        client, 0x3108, 8, slave_id,
+        retries, retry_delay, "inversor DC/AC 0x3108",
+    )
+    if not power_regs:
+        return None
+
+    time.sleep(inter_delay)
+    temp_regs = read_input_block(
+        client, 0x3111, 2, slave_id,
+        retries, retry_delay, "inversor temperaturas 0x3111",
+    )
+
+    time.sleep(inter_delay)
+    status_regs = read_input_block(
+        client, 0x3202, 1, slave_id,
+        retries, retry_delay, "inversor estado 0x3202",
+    )
+
+    time.sleep(inter_delay)
+    discrete = read_discrete_block(
+        client, 0x2000, 1, slave_id,
+        retries, retry_delay, "inversor sobretemperatura 0x2000",
+    )
 
     status = status_regs[0] if status_regs else None
     overtemp = discrete[0] if discrete else None
-    return parse_inverter(regs, status, overtemp)
+    return parse_inverter(power_regs, temp_regs, status, overtemp)
 
 
 def make_client(reader_cfg):
@@ -175,7 +247,7 @@ def make_client(reader_cfg):
         parity="N",
         stopbits=1,
         bytesize=8,
-        timeout=1,
+        timeout=reader_cfg["timeout_sec"],
     )
     if not client.connect():
         raise RuntimeError(
@@ -273,7 +345,8 @@ def print_values(reader_cfg, values):
     print(f"Perfil: {reader_cfg['device_type']}")
     print(
         f"Puerto: {reader_cfg['serial_port']} "
-        f"@{reader_cfg['baudrate']} slave={reader_cfg['slave_id']}"
+        f"@{reader_cfg['baudrate']} slave={reader_cfg['slave_id']} "
+        f"timeout={reader_cfg['timeout_sec']}s"
     )
     for field in PROFILE_FIELDS[reader_cfg["device_type"]]:
         print(f"  {field}: {format_value(values.get(field))}")
@@ -398,7 +471,18 @@ def main():
         action="store_true",
         help="lee una vez, imprime los valores y sale",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="activa el log DEBUG de pymodbus",
+    )
     args = parser.parse_args()
+
+    if args.debug:
+        logging.basicConfig(
+            level=logging.DEBUG,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
 
     cfg = load_or_create_config()
 
@@ -413,7 +497,9 @@ def main():
             "Configuración del lector válida: "
             f"{reader_cfg['device_type']} "
             f"({reader_cfg['serial_port']} @ {reader_cfg['baudrate']}, "
-            f"slave={reader_cfg['slave_id']})"
+            f"slave={reader_cfg['slave_id']}, "
+            f"timeout={reader_cfg['timeout_sec']}s, "
+            f"retries={reader_cfg['read_retries']})"
         )
         return 0
 

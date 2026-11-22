@@ -20,6 +20,10 @@ DEFAULT_CFG = {
     "slave_id": None,
     "read_interval_sec": 5,
     "log_interval_min": 5,
+    "timeout_sec": 2.0,
+    "read_retries": 3,
+    "read_retry_delay_sec": 0.2,
+    "inter_read_delay_sec": 0.1,
 }
 
 DEVICE_ALIASES = {
@@ -141,13 +145,26 @@ def get_reader_config(cfg):
     try:
         read_interval_sec = int(cfg.get("read_interval_sec", 5))
         log_interval_min = int(cfg.get("log_interval_min", 5))
+        timeout_sec = float(cfg.get("timeout_sec", 2.0))
+        read_retries = int(cfg.get("read_retries", 3))
+        read_retry_delay_sec = float(cfg.get("read_retry_delay_sec", 0.2))
+        inter_read_delay_sec = float(cfg.get("inter_read_delay_sec", 0.1))
     except (TypeError, ValueError):
-        raise ValueError("read_interval_sec y log_interval_min deben ser enteros")
+        raise ValueError(
+            "revisa read_interval_sec, log_interval_min, timeout_sec, "
+            "read_retries y los retardos"
+        )
 
     if read_interval_sec <= 0:
         raise ValueError("read_interval_sec debe ser mayor que cero")
     if log_interval_min <= 0:
         raise ValueError("log_interval_min debe ser mayor que cero")
+    if timeout_sec <= 0:
+        raise ValueError("timeout_sec debe ser mayor que cero")
+    if read_retries < 1:
+        raise ValueError("read_retries debe ser al menos 1")
+    if read_retry_delay_sec < 0 or inter_read_delay_sec < 0:
+        raise ValueError("los retardos no pueden ser negativos")
 
     return {
         "device_type": device_type,
@@ -156,6 +173,10 @@ def get_reader_config(cfg):
         "slave_id": slave_id,
         "read_interval_sec": read_interval_sec,
         "log_interval_min": log_interval_min,
+        "timeout_sec": timeout_sec,
+        "read_retries": read_retries,
+        "read_retry_delay_sec": read_retry_delay_sec,
+        "inter_read_delay_sec": inter_read_delay_sec,
     }
 
 

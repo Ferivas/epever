@@ -142,6 +142,10 @@ cfg = {
     "slave_id": None,
     "read_interval_sec": 5,
     "log_interval_min": 5,
+    "timeout_sec": 2.0,
+    "read_retries": 3,
+    "read_retry_delay_sec": 0.2,
+    "inter_read_delay_sec": 0.1,
 }
 with open(sys.argv[1], "w") as f:
     json.dump(cfg, f, indent=4)
