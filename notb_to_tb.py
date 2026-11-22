@@ -2,129 +2,124 @@
 import os
 import sys
 import time
-import json
 import requests
 from datetime import datetime
-from urllib.parse import urlparse
+
+from epever_config import (
+    CFG_FILE,
+    config_is_valid,
+    load_or_create_config,
+)
 
 # -----------------------------
 # RUTAS
 # -----------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 NOTB_DIR = os.path.join(BASE_DIR, "NOTB")
-CFG_FILE = os.path.join(BASE_DIR, "config_tb.json")
-LEGACY_CFG_FILE = os.path.join(BASE_DIR, "tb_config.json")
 
-# -----------------------------
-# CONFIG POR DEFECTO
-# -----------------------------
-DEFAULT_CFG = {
-    "url": "https://thingsboard.cloud",
-    "token": "ACCESS_TOKEN_DEL_DISPOSITIVO",
-    "scan_interval_sec": 30,
-    "cfg_retry_sec": 10
-}
-
-# -----------------------------
-# CONFIG
-# -----------------------------
-def migrate_legacy_config():
-    """Migra tb_config.json (nombre antiguo) a config_tb.json."""
-    if os.path.exists(CFG_FILE) or not os.path.exists(LEGACY_CFG_FILE):
-        return
-
-    try:
-        os.replace(LEGACY_CFG_FILE, CFG_FILE)
-        print("?? tb_config.json migrado a config_tb.json")
-    except OSError as e:
-        print(f"?? No se pudo migrar tb_config.json: {e}")
-
-
-def load_or_create_config():
-    cfg_changed = False
-
-    migrate_legacy_config()
-
-    if not os.path.exists(CFG_FILE):
-        cfg = DEFAULT_CFG.copy()
-        cfg_changed = True
-        print("?? config_tb.json creado con valores por defecto")
-    else:
-        try:
-            with open(CFG_FILE, "r") as f:
-                cfg = json.load(f)
-        except Exception as e:
-            print(f"?? Error leyendo config_tb.json: {e}")
-            cfg = DEFAULT_CFG.copy()
-            cfg_changed = True
-
-    # Completar claves faltantes
-    for k, v in DEFAULT_CFG.items():
-        if k not in cfg:
-            cfg[k] = v
-            cfg_changed = True
-
-    if cfg_changed:
-        with open(CFG_FILE, "w") as f:
-            json.dump(cfg, f, indent=4)
-
-    return cfg
-
-
-def config_is_valid(cfg):
-    url = str(cfg.get("url", "")).strip()
-    token = str(cfg.get("token", "")).strip()
-
-    parsed_url = urlparse(url)
-    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
-        return False
-
-    if not token or token == DEFAULT_CFG["token"]:
-        return False
-
-    try:
-        if int(cfg.get("scan_interval_sec", 0)) <= 0:
-            return False
-        if int(cfg.get("cfg_retry_sec", 0)) <= 0:
-            return False
-    except (TypeError, ValueError):
-        return False
-
-    return True
 
 # -----------------------------
 # PARSEO Y ENVIO
 # -----------------------------
+def optional_float(value):
+    value = value.strip()
+    return float(value) if value else None
+
+
 def parse_line(line):
-    parts = line.strip().split(",")
+    parts = [part.strip() for part in line.strip().split(",")]
 
-    if len(parts) < 14:
+    try:
+        if len(parts) == 14:
+            (
+                _,
+                date_str,
+                time_str,
+                _mac,
+                pv_v,
+                pv_i,
+                pv_p,
+                bat_v,
+                bat_i,
+                bat_p,
+                load_v,
+                load_i,
+                load_p,
+                qod,
+            ) = parts
+
+            data = {
+                "pv_v": float(pv_v),
+                "pv_i": float(pv_i),
+                "pv_pwr": float(pv_p),
+                "bat_v": float(bat_v),
+                "bat_i": float(bat_i),
+                "bat_pwr": float(bat_p),
+                "load_v": float(load_v),
+                "load_i": float(load_i),
+                "load_pwr": float(load_p),
+                "qod": float(qod),
+            }
+
+        elif len(parts) == 20:
+            (
+                _,
+                date_str,
+                time_str,
+                _mac,
+                _device_type,
+                dc_v,
+                dc_i,
+                dc_pwr,
+                ac_v,
+                ac_i,
+                ac_pwr,
+                dev_temp_c,
+                hs_temp_c,
+                status_raw,
+                status_input,
+                status_load,
+                running,
+                fault,
+                overtemp,
+                qod,
+            ) = parts
+
+            data = {
+                "dc_v": float(dc_v),
+                "dc_i": float(dc_i),
+                "dc_pwr": float(dc_pwr),
+                "ac_v": float(ac_v),
+                "ac_i": float(ac_i),
+                "ac_pwr": float(ac_pwr),
+                "dev_temp_c": float(dev_temp_c),
+                "hs_temp_c": float(hs_temp_c),
+                "qod": float(qod),
+            }
+
+            for key, raw in (
+                ("status_raw", status_raw),
+                ("status_input", status_input),
+                ("status_load", status_load),
+                ("running", running),
+                ("fault", fault),
+                ("overtemp", overtemp),
+            ):
+                value = optional_float(raw)
+                if value is not None:
+                    data[key] = value
+
+        else:
+            return None
+
+        dt = datetime.strptime(
+            f"{date_str} {time_str}",
+            "%d/%m/%y %H:%M:%S",
+        )
+        ts = int(dt.timestamp() * 1000)
+
+    except (TypeError, ValueError):
         return None
-
-    _, date_str, time_str, mac, \
-    pv_v, pv_i, pv_p, \
-    bat_v, bat_i, bat_p, \
-    load_v, load_i, load_p, \
-    qod = parts
-
-    dt = datetime.strptime(
-        f"{date_str} {time_str}",
-        "%d/%m/%y %H:%M:%S"
-    )
-    ts = int(dt.timestamp() * 1000)
-
-    data = {
-        "pv_v": float(pv_v),
-        "pv_i": float(pv_i),
-        "pv_pwr": float(pv_p),
-        "bat_v": float(bat_v),
-        "bat_i": float(bat_i),
-        "bat_pwr": float(bat_p),
-        "load_v": float(load_v),
-        "load_i": float(load_i),
-        "load_pwr": float(load_p),
-        "qod": float(qod)
-    }
 
     return ts, data
 
@@ -133,81 +128,88 @@ def send_to_tb(tb_url, token, ts, data):
     url = f"{tb_url}/api/v1/{token}/telemetry"
     payload = {
         "ts": ts,
-        "values": data
+        "values": data,
     }
     r = requests.post(url, json=payload, timeout=5)
     return r.status_code == 200
 
-# -----------------------------
-# MODO DE VALIDACIÓN (systemd ExecCondition)
-# -----------------------------
-if "--check-config" in sys.argv[1:]:
-    cfg = load_or_create_config()
-    if config_is_valid(cfg):
-        print("Configuración válida")
-        sys.exit(0)
 
-    print(
-        "Configuración no válida: define una URL http(s) y un token real "
-        f"en {CFG_FILE}"
-    )
-    sys.exit(1)
+def main():
+    # -----------------------------
+    # MODO DE VALIDACIÓN (systemd ExecCondition)
+    # -----------------------------
+    if "--check-config" in sys.argv[1:]:
+        cfg = load_or_create_config()
+        if config_is_valid(cfg):
+            print("Configuración válida")
+            return 0
 
-# -----------------------------
-# LOOP PRINCIPAL
-# -----------------------------
-print("?? Enviador NOTB ? ThingsBoard iniciado")
+        print(
+            "Configuración no válida: define una URL http(s) y un token real "
+            f"en {CFG_FILE}"
+        )
+        return 1
 
-while True:
-    cfg = load_or_create_config()
+    # -----------------------------
+    # LOOP PRINCIPAL
+    # -----------------------------
+    print("Enviador NOTB -> ThingsBoard iniciado")
 
-    SCAN_INTERVAL_SEC = int(cfg["scan_interval_sec"])
-    CFG_RETRY_SEC = int(cfg["cfg_retry_sec"])
+    while True:
+        cfg = load_or_create_config()
 
-    if not config_is_valid(cfg):
-        print("Esperando token valido en config_tb.json...")
-        time.sleep(CFG_RETRY_SEC)
-        continue
+        scan_interval_sec = int(cfg["scan_interval_sec"])
+        cfg_retry_sec = int(cfg["cfg_retry_sec"])
 
-    TB_URL = cfg["url"].rstrip("/")
-    TB_TOKEN = cfg["token"]
+        if not config_is_valid(cfg):
+            print("Esperando token valido en config_tb.json...")
+            time.sleep(cfg_retry_sec)
+            continue
 
-    try:
-        files = sorted(f for f in os.listdir(NOTB_DIR) if f.startswith("NO_"))
+        tb_url = cfg["url"].rstrip("/")
+        tb_token = cfg["token"]
 
-        for fname in files:
-            path = os.path.join(NOTB_DIR, fname)
-            print(f"?? Procesando {fname}")
+        try:
+            files = sorted(
+                f for f in os.listdir(NOTB_DIR) if f.startswith("NO_")
+            )
 
-            with open(path, "r") as f:
-                lines = f.readlines()
+            for fname in files:
+                path = os.path.join(NOTB_DIR, fname)
+                print(f"Procesando {fname}")
 
-            if len(lines) <= 1:
-                continue
+                with open(path, "r") as f:
+                    lines = f.readlines()
 
-            data_lines = lines[1:]
-            all_sent = True
-
-            for line in data_lines:
-                parsed = parse_line(line)
-                if not parsed:
+                if len(lines) <= 1:
                     continue
 
-                ts, data = parsed
+                all_sent = True
 
-                if not send_to_tb(TB_URL, TB_TOKEN, ts, data):
-                    print("? Error enviando a ThingsBoard")
-                    all_sent = False
-                    break
+                for line in lines[1:]:
+                    parsed = parse_line(line)
+                    if not parsed:
+                        continue
 
-                print(f"?? Enviado OK {ts}")
+                    ts, data = parsed
 
-            if all_sent:
-                os.remove(path)
-                print(f"?? Archivo {fname} eliminado")
+                    if not send_to_tb(tb_url, tb_token, ts, data):
+                        print("ERROR: fallo enviando a ThingsBoard")
+                        all_sent = False
+                        break
 
-        time.sleep(SCAN_INTERVAL_SEC)
+                    print(f"Enviado OK {ts}")
 
-    except Exception as e:
-        print(f"?? Error general: {e}")
-        time.sleep(10)
+                if all_sent:
+                    os.remove(path)
+                    print(f"Archivo {fname} eliminado")
+
+            time.sleep(scan_interval_sec)
+
+        except Exception as e:
+            print(f"ERROR general: {e}")
+            time.sleep(10)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

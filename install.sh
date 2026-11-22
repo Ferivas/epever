@@ -27,6 +27,8 @@ Variables opcionales (solo al crear config_tb.json):
   TB_URL           URL de ThingsBoard (por defecto https://thingsboard.cloud)
   TB_TOKEN         Token de acceso del dispositivo.
                    Sin token real, notb_to_tb.service no arrancará.
+  DEVICE_TYPE      tracer (por defecto) o inverter (IPower-Plus).
+                   Con inverter se usa el ID de esclavo 3 por defecto.
 EOF
 }
 
@@ -123,6 +125,7 @@ if [[ ! -f "$CFG_FILE" ]]; then
     info "Creando config_tb.json inicial..."
     TB_URL="${TB_URL:-https://thingsboard.cloud}" \
     TB_TOKEN="${TB_TOKEN:-ACCESS_TOKEN_DEL_DISPOSITIVO}" \
+    DEVICE_TYPE="${DEVICE_TYPE:-tracer}" \
     "$VENV_DIR/bin/python" - "$CFG_FILE" <<'PY'
 import json
 import os
@@ -133,6 +136,12 @@ cfg = {
     "token": os.environ["TB_TOKEN"],
     "scan_interval_sec": 30,
     "cfg_retry_sec": 10,
+    "device_type": os.environ["DEVICE_TYPE"],
+    "serial_port": "/dev/serial0",
+    "baudrate": 115200,
+    "slave_id": None,
+    "read_interval_sec": 5,
+    "log_interval_min": 5,
 }
 with open(sys.argv[1], "w") as f:
     json.dump(cfg, f, indent=4)
@@ -236,6 +245,7 @@ After=network.target
 User=$SERVICE_USER
 Group=$SERVICE_USER
 WorkingDirectory=$PROJECT_DIR
+ExecCondition="$VENV_DIR/bin/python" "$PROJECT_DIR/epevercsv_qod.py" --check-config
 ExecStart="$VENV_DIR/bin/python" "$PROJECT_DIR/epevercsv_qod.py"
 Environment=PYTHONUNBUFFERED=1
 Restart=always
@@ -289,9 +299,16 @@ else
     CONFIG_STATUS="pendiente (token/URL reales)"
 fi
 
+if "$VENV_DIR/bin/python" "$PROJECT_DIR/epevercsv_qod.py" --check-config >/dev/null 2>&1; then
+    READER_STATUS="válida"
+else
+    READER_STATUS="inválida (revisa device_type, puerto y slave_id)"
+fi
+
 echo
 info "Instalación completada."
 info "Configuración ThingsBoard: $CONFIG_STATUS"
+info "Configuración del lector:  $READER_STATUS"
 info "Archivo de configuración:  $CFG_FILE"
 info "Logs: journalctl -u epever-modbus.service -f"
 info "      journalctl -u notb_to_tb.service -f"
@@ -305,4 +322,10 @@ if [[ "$CONFIG_STATUS" != "válida" ]]; then
     echo
     warn "Edita $CFG_FILE con una URL y un token reales y luego ejecuta:"
     warn "  sudo systemctl start notb_to_tb.service"
+fi
+
+if [[ "$READER_STATUS" != "válida" ]]; then
+    echo
+    warn "Revisa device_type, serial_port, baudrate y slave_id en:"
+    warn "  $CFG_FILE"
 fi

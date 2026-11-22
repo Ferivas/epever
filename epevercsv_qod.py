@@ -1,215 +1,430 @@
 # -*- coding: utf-8 -*-
 """
-Created on Mon Feb  9 16:11:26 2026
+Lectura Modbus de un cargador solar EPEVER Tracer o de un inversor
+EPEVER IPower-Plus (IP4000-41-Plus).
 
-@author: Fernando
+Perfil seleccionable mediante "device_type" en config_tb.json.
 """
 
-from pymodbus.client.sync import ModbusSerialClient
-import time
+import argparse
 import csv
 import os
+import sys
+import time
 from datetime import datetime
 
-# -----------------------------
-# CONFIGURACIÓN
-# -----------------------------
-PORT = "/dev/serial0"
-BAUDRATE = 115200
-SLAVE_ID = 1
+from pymodbus.client.sync import ModbusSerialClient
 
-READ_INTERVAL_SEC = 5
-LOG_INTERVAL_MIN = 5   # N minutos (00,05,10...)
+from epever_config import (
+    get_reader_config,
+    load_or_create_config,
+)
 
-# -----------------------------
-# DIRECTORIO BASE DEL SCRIPT
-# -----------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
 DATOS_DIR = os.path.join(BASE_DIR, "DATOS")
-NOTB_DIR  = os.path.join(BASE_DIR, "NOTB")
+NOTB_DIR = os.path.join(BASE_DIR, "NOTB")
 
-os.makedirs(DATOS_DIR, exist_ok=True)
-os.makedirs(NOTB_DIR, exist_ok=True)
+TRACER_FIELDS = [
+    "pv_v", "pv_i", "pv_pwr",
+    "bat_v", "bat_i", "bat_pwr",
+    "load_v", "load_i", "load_pwr",
+]
 
-# -----------------------------
-# MAC eth0 (sin :)
-# -----------------------------
+INVERTER_FIELDS = [
+    "dc_v", "dc_i", "dc_pwr",
+    "ac_v", "ac_i", "ac_pwr",
+    "dev_temp_c", "hs_temp_c",
+    "status_raw", "status_input", "status_load",
+    "running", "fault", "overtemp",
+]
+
+PROFILE_FIELDS = {
+    "tracer": TRACER_FIELDS,
+    "inverter": INVERTER_FIELDS,
+}
+
+PROFILE_SUFFIX = {
+    "tracer": "",
+    "inverter": "_inverter",
+}
+
+# Estos campos representan estados; se guarda el último valor de la ventana,
+# no el promedio.
+LAST_VALUE_FIELDS = {
+    "status_raw", "status_input", "status_load",
+    "running", "fault", "overtemp",
+}
+
+
 def get_mac_eth0():
     try:
         with open("/sys/class/net/eth0/address") as f:
             return f.read().strip().replace(":", "").upper()
-    except:
+    except OSError:
         return "UNKNOWNMAC"
+
 
 DEVICE_MAC = get_mac_eth0()
 
-# -----------------------------
-# MODBUS
-# -----------------------------
-client = ModbusSerialClient(
-    method="rtu",
-    port=PORT,
-    baudrate=BAUDRATE,
-    parity='N',
-    stopbits=1,
-    bytesize=8,
-    timeout=1
-)
-
-if not client.connect():
-    print("❌ No se pudo conectar al controlador")
-    exit(1)
-
-print("✅ Conectado al controlador solar")
-print(f"🆔 MAC RPi: {DEVICE_MAC}")
-
-# -----------------------------
-# FUNCIONES
-# -----------------------------
-def read_block(addr, count):
-    rr = client.read_input_registers(addr, count, unit=SLAVE_ID)
-    if rr.isError():
-        return None
-    return rr.registers
 
 def u32(low, high):
     return (high << 16) | low
 
-def get_datos_filename(dt):
+
+def s16(value):
+    return value - 0x10000 if value & 0x8000 else value
+
+
+# -----------------------------
+# DECODIFICACIÓN POR PERFIL
+# -----------------------------
+def parse_tracer(regs):
+    """Registros 0x3100-0x310F del Tracer1210AN."""
+    if not regs or len(regs) < 16:
+        return None
+
+    return {
+        "pv_v": regs[0] / 100.0,
+        "pv_i": regs[1] / 100.0,
+        "pv_pwr": u32(regs[2], regs[3]) / 100.0,
+        "bat_v": regs[4] / 100.0,
+        "bat_i": regs[5] / 100.0,
+        "bat_pwr": u32(regs[6], regs[7]) / 100.0,
+        "load_v": regs[12] / 100.0,
+        "load_i": regs[13] / 100.0,
+        "load_pwr": u32(regs[14], regs[15]) / 100.0,
+    }
+
+
+def parse_inverter(regs, status, overtemp):
+    """Registros 0x3108-0x3112 del IP4000-41-Plus."""
+    if not regs or len(regs) < 11:
+        return None
+
+    values = {
+        "dc_v": regs[0] / 100.0,
+        "dc_i": regs[1] / 100.0,
+        "dc_pwr": u32(regs[2], regs[3]) / 100.0,
+        "ac_v": regs[4] / 100.0,
+        "ac_i": regs[5] / 100.0,
+        "ac_pwr": u32(regs[6], regs[7]) / 100.0,
+        "dev_temp_c": s16(regs[9]) / 100.0,
+        "hs_temp_c": s16(regs[10]) / 100.0,
+    }
+
+    if status is None:
+        values.update({
+            "status_raw": None,
+            "status_input": None,
+            "status_load": None,
+            "running": None,
+            "fault": None,
+        })
+    else:
+        values.update({
+            "status_raw": status,
+            "status_input": (status >> 14) & 0x03,
+            "status_load": (status >> 12) & 0x03,
+            "running": status & 0x01,
+            "fault": (status >> 1) & 0x01,
+        })
+
+    values["overtemp"] = None if overtemp is None else int(overtemp)
+    return values
+
+
+# -----------------------------
+# MODBUS
+# -----------------------------
+def read_input_block(client, address, count, slave_id):
+    rr = client.read_input_registers(address, count, unit=slave_id)
+    if rr.isError():
+        return None
+    return rr.registers
+
+
+def read_discrete_block(client, address, count, slave_id):
+    rr = client.read_discrete_inputs(address, count, unit=slave_id)
+    if rr.isError():
+        return None
+    return rr.bits
+
+
+def read_sample(client, reader_cfg):
+    device_type = reader_cfg["device_type"]
+    slave_id = reader_cfg["slave_id"]
+
+    if device_type == "tracer":
+        regs = read_input_block(client, 0x3100, 16, slave_id)
+        return parse_tracer(regs)
+
+    regs = read_input_block(client, 0x3108, 11, slave_id)
+    status_regs = read_input_block(client, 0x3202, 1, slave_id)
+    discrete = read_discrete_block(client, 0x2000, 1, slave_id)
+
+    status = status_regs[0] if status_regs else None
+    overtemp = discrete[0] if discrete else None
+    return parse_inverter(regs, status, overtemp)
+
+
+def make_client(reader_cfg):
+    client = ModbusSerialClient(
+        method="rtu",
+        port=reader_cfg["serial_port"],
+        baudrate=reader_cfg["baudrate"],
+        parity="N",
+        stopbits=1,
+        bytesize=8,
+        timeout=1,
+    )
+    if not client.connect():
+        raise RuntimeError(
+            f"No se pudo conectar en {reader_cfg['serial_port']}"
+        )
+    return client
+
+
+# -----------------------------
+# ARCHIVOS
+# -----------------------------
+def get_datos_filename(dt, device_type):
+    suffix = PROFILE_SUFFIX[device_type]
     return os.path.join(
         DATOS_DIR,
-        f"{dt.strftime('%y%m')}_{DEVICE_MAC}.csv"
+        f"{dt.strftime('%y%m')}_{DEVICE_MAC}{suffix}.csv",
     )
 
-def get_notb_filename(dt):
+
+def get_notb_filename(dt, device_type):
+    suffix = PROFILE_SUFFIX[device_type]
     return os.path.join(
         NOTB_DIR,
-        f"NO_{dt.strftime('%y%m')}_{DEVICE_MAC}.txt"
+        f"NO_{dt.strftime('%y%m')}_{DEVICE_MAC}{suffix}.txt",
     )
 
-def write_header_if_needed(filename):
+
+def get_header(device_type):
+    if device_type == "tracer":
+        return [
+            "IDtrama", "Fecha", "Hora", "IDMAC",
+            *TRACER_FIELDS,
+            "qod",
+        ]
+
+    return [
+        "IDtrama", "Fecha", "Hora", "IDMAC", "device_type",
+        *INVERTER_FIELDS,
+        "qod",
+    ]
+
+
+def write_header_if_needed(filename, header):
     if not os.path.exists(filename):
         with open(filename, "w", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                "IDtrama", "Fecha", "Hora", "IDMAC",
-                "pv_v", "pv_i", "pv_pwr",
-                "bat_v", "bat_i", "bat_pwr",
-                "load_v", "load_i", "load_pwr",
-                "qod"
-            ])
+            csv.writer(f).writerow(header)
+        return
+
+    with open(filename, "r", newline="") as f:
+        current = next(csv.reader(f), [])
+
+    if current == header:
+        return
+
+    backup = f"{filename}.bak-{datetime.now():%Y%m%d%H%M%S}"
+    os.replace(filename, backup)
+    print(f"AVISO: cabecera distinta en {filename}; guardado como {backup}")
+
+    with open(filename, "w", newline="") as f:
+        csv.writer(f).writerow(header)
+
 
 def write_csv(filename, row):
     with open(filename, "a", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(row)
+        csv.writer(f).writerow(row)
+
+
+def format_value(value):
+    if value is None:
+        return ""
+    return round(value, 2)
+
+
+def build_row(now, reader_cfg, averages, qod):
+    device_type = reader_cfg["device_type"]
+    row = [
+        "A",
+        now.strftime("%d/%m/%y"),
+        now.strftime("%H:%M:%S"),
+        DEVICE_MAC,
+    ]
+
+    if device_type == "inverter":
+        row.append(device_type)
+
+    row.extend(format_value(averages.get(field)) for field in PROFILE_FIELDS[device_type])
+    row.append(qod)
+    return row
+
 
 # -----------------------------
-# ACUMULADORES
+# EJECUCIÓN
 # -----------------------------
-acc = {
-    "pv_v": 0.0, "pv_i": 0.0, "pv_p": 0.0,
-    "bat_v": 0.0, "bat_i": 0.0, "bat_p": 0.0,
-    "load_v": 0.0, "load_i": 0.0, "load_p": 0.0
-}
+def print_values(reader_cfg, values):
+    print(f"Perfil: {reader_cfg['device_type']}")
+    print(
+        f"Puerto: {reader_cfg['serial_port']} "
+        f"@{reader_cfg['baudrate']} slave={reader_cfg['slave_id']}"
+    )
+    for field in PROFILE_FIELDS[reader_cfg["device_type"]]:
+        print(f"  {field}: {format_value(values.get(field))}")
 
-ok_count = 0
-total_count = 0
-current_slot = None
 
-# -----------------------------
-# LOOP PRINCIPAL
-# -----------------------------
-try:
-    while True:
-        now = datetime.now()
-        slot_id = (now.day, now.hour, now.minute // LOG_INTERVAL_MIN)
+def run_read_once(reader_cfg):
+    client = make_client(reader_cfg)
+    try:
+        values = read_sample(client, reader_cfg)
+        if not values:
+            print("ERROR: no se pudo leer el dispositivo")
+            return 1
+        print_values(reader_cfg, values)
+        return 0
+    finally:
+        client.close()
 
-        total_count += 1
 
-        regs = read_block(0x3100, 16)
-        if regs:
-            # ☀️ Panel
-            pv_v = regs[0] / 100.0
-            pv_i = regs[1] / 100.0
-            pv_p = u32(regs[2], regs[3]) / 100.0
+def run_loop(reader_cfg):
+    device_type = reader_cfg["device_type"]
+    fields = PROFILE_FIELDS[device_type]
+    header = get_header(device_type)
+    log_interval_min = reader_cfg["log_interval_min"]
 
-            # 🔋 Batería
-            bat_v = regs[4] / 100.0
-            bat_i = regs[5] / 100.0
-            bat_p = u32(regs[6], regs[7]) / 100.0
+    os.makedirs(DATOS_DIR, exist_ok=True)
+    os.makedirs(NOTB_DIR, exist_ok=True)
 
-            # 💡 Carga
-            load_v = regs[12] / 100.0
-            load_i = regs[13] / 100.0
-            load_p = u32(regs[14], regs[15]) / 100.0
+    accumulators = {field: 0.0 for field in fields}
+    counts = {field: 0 for field in fields}
+    last_values = {field: None for field in fields}
+
+    ok_count = 0
+    total_count = 0
+    current_slot = None
+
+    client = make_client(reader_cfg)
+    print(f"Conectado: {device_type} (slave={reader_cfg['slave_id']})")
+    print(f"MAC RPi: {DEVICE_MAC}")
+
+    try:
+        while True:
+            now = datetime.now()
+            slot_id = (now.day, now.hour, now.minute // log_interval_min)
 
             if current_slot is None:
                 current_slot = slot_id
+            elif slot_id != current_slot:
+                if ok_count > 0:
+                    averages = {}
+                    for field in fields:
+                        if field in LAST_VALUE_FIELDS:
+                            averages[field] = last_values[field]
+                        elif counts[field]:
+                            averages[field] = accumulators[field] / counts[field]
+                        else:
+                            averages[field] = None
 
-            if slot_id == current_slot:
-                acc["pv_v"] += pv_v
-                acc["pv_i"] += pv_i
-                acc["pv_p"] += pv_p
+                    qod = round((ok_count * 100.0) / total_count, 1)
 
-                acc["bat_v"] += bat_v
-                acc["bat_i"] += bat_i
-                acc["bat_p"] += bat_p
+                    datos_file = get_datos_filename(now, device_type)
+                    notb_file = get_notb_filename(now, device_type)
 
-                acc["load_v"] += load_v
-                acc["load_i"] += load_i
-                acc["load_p"] += load_p
+                    write_header_if_needed(datos_file, header)
+                    write_header_if_needed(notb_file, header)
+
+                    row = build_row(now, reader_cfg, averages, qod)
+                    write_csv(datos_file, row)
+                    write_csv(notb_file, row)
+
+                    print(
+                        f"Promedio guardado ({ok_count}/{total_count}) "
+                        f"QOD={qod}% perfil={device_type}"
+                    )
+
+                for field in fields:
+                    accumulators[field] = 0.0
+                    counts[field] = 0
+                    last_values[field] = None
+
+                ok_count = 0
+                total_count = 0
+                current_slot = slot_id
+
+            total_count += 1
+            values = read_sample(client, reader_cfg)
+
+            if values:
+                for field in fields:
+                    value = values.get(field)
+                    if value is None:
+                        continue
+
+                    if field in LAST_VALUE_FIELDS:
+                        last_values[field] = value
+                    else:
+                        accumulators[field] += value
+                        counts[field] += 1
 
                 ok_count += 1
-        else:
-            print("⚠️ Error leyendo Modbus")
+            else:
+                print("AVISO: error leyendo Modbus")
 
-        # Cambio de ventana → guardar promedio
-        if slot_id != current_slot and ok_count > 0:
-            avg = {k: acc[k] / ok_count for k in acc}
-            qod = round((ok_count * 100.0) / total_count, 1)
+            time.sleep(reader_cfg["read_interval_sec"])
 
-            datos_file = get_datos_filename(now)
-            notb_file  = get_notb_filename(now)
+    except KeyboardInterrupt:
+        print("\nFinalizando")
+    finally:
+        client.close()
 
-            write_header_if_needed(datos_file)
-            write_header_if_needed(notb_file)
 
-            row = [
-                "A",
-                now.strftime("%d/%m/%y"),
-                now.strftime("%H:%M:%S"),
-                DEVICE_MAC,
-                round(avg["pv_v"], 2),
-                round(avg["pv_i"], 2),
-                round(avg["pv_p"], 2),
-                round(avg["bat_v"], 2),
-                round(avg["bat_i"], 2),
-                round(avg["bat_p"], 2),
-                round(avg["load_v"], 2),
-                round(avg["load_i"], 2),
-                round(avg["load_p"], 2),
-                qod
-            ]
+def main():
+    parser = argparse.ArgumentParser(
+        description="Lector Modbus EPEVER Tracer / IPower-Plus"
+    )
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="valida la configuración del lector y sale",
+    )
+    parser.add_argument(
+        "--read-once",
+        action="store_true",
+        help="lee una vez, imprime los valores y sale",
+    )
+    args = parser.parse_args()
 
-            write_csv(datos_file, row)
-            write_csv(notb_file, row)
+    cfg = load_or_create_config()
 
-            print(f"💾 Promedio guardado ({ok_count}/{total_count}) QOD={qod}%")
+    try:
+        reader_cfg = get_reader_config(cfg)
+    except ValueError as e:
+        print(f"Configuración del lector inválida: {e}")
+        return 1
 
-            # Reset ventana
-            for k in acc:
-                acc[k] = 0.0
+    if args.check_config:
+        print(
+            "Configuración del lector válida: "
+            f"{reader_cfg['device_type']} "
+            f"({reader_cfg['serial_port']} @ {reader_cfg['baudrate']}, "
+            f"slave={reader_cfg['slave_id']})"
+        )
+        return 0
 
-            ok_count = 0
-            total_count = 0
-            current_slot = slot_id
+    try:
+        if args.read_once:
+            return run_read_once(reader_cfg)
+        return run_loop(reader_cfg)
+    except RuntimeError as e:
+        print(f"ERROR: {e}")
+        return 1
 
-        time.sleep(READ_INTERVAL_SEC)
 
-except KeyboardInterrupt:
-    print("\n⏹ Finalizando")
-
-finally:
-    client.close()
+if __name__ == "__main__":
+    sys.exit(main())
