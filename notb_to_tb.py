@@ -61,29 +61,56 @@ def parse_line(line):
                 "qod": float(qod),
             }
 
-        elif len(parts) == 20:
-            (
-                _,
-                date_str,
-                time_str,
-                _mac,
-                _device_type,
-                dc_v,
-                dc_i,
-                dc_pwr,
-                ac_v,
-                ac_i,
-                ac_pwr,
-                dev_temp_c,
-                hs_temp_c,
-                status_raw,
-                status_input,
-                status_load,
-                running,
-                fault,
-                overtemp,
-                qod,
-            ) = parts
+        elif len(parts) in (20, 21):
+            ac_energy_wh = None
+
+            if len(parts) == 21:
+                (
+                    _,
+                    date_str,
+                    time_str,
+                    _mac,
+                    _device_type,
+                    dc_v,
+                    dc_i,
+                    dc_pwr,
+                    ac_v,
+                    ac_i,
+                    ac_pwr,
+                    ac_energy_wh,
+                    dev_temp_c,
+                    hs_temp_c,
+                    status_raw,
+                    status_input,
+                    status_load,
+                    running,
+                    fault,
+                    overtemp,
+                    qod,
+                ) = parts
+            else:
+                (
+                    _,
+                    date_str,
+                    time_str,
+                    _mac,
+                    _device_type,
+                    dc_v,
+                    dc_i,
+                    dc_pwr,
+                    ac_v,
+                    ac_i,
+                    ac_pwr,
+                    dev_temp_c,
+                    hs_temp_c,
+                    status_raw,
+                    status_input,
+                    status_load,
+                    running,
+                    fault,
+                    overtemp,
+                    qod,
+                ) = parts
 
             data = {
                 "dc_v": float(dc_v),
@@ -96,6 +123,10 @@ def parse_line(line):
                 "hs_temp_c": float(hs_temp_c),
                 "qod": float(qod),
             }
+
+            energy_value = optional_float(ac_energy_wh) if ac_energy_wh is not None else None
+            if energy_value is not None:
+                data["ac_energy_wh"] = energy_value
 
             for key, raw in (
                 ("status_raw", status_raw),

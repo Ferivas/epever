@@ -343,10 +343,10 @@ Formato CSV del cargador (14 columnas):
 IDtrama,Fecha,Hora,IDMAC,pv_v,pv_i,pv_pwr,bat_v,bat_i,bat_pwr,load_v,load_i,load_pwr,qod
 ```
 
-Formato CSV del inversor (20 columnas):
+Formato CSV del inversor (21 columnas):
 
 ```text
-IDtrama,Fecha,Hora,IDMAC,device_type,dc_v,dc_i,dc_pwr,ac_v,ac_i,ac_pwr,
+IDtrama,Fecha,Hora,IDMAC,device_type,dc_v,dc_i,dc_pwr,ac_v,ac_i,ac_pwr,ac_energy_wh,
 dev_temp_c,hs_temp_c,status_raw,status_input,status_load,running,fault,overtemp,qod
 ```
 
@@ -360,8 +360,13 @@ dev_temp_c,hs_temp_c,status_raw,status_input,status_load,running,fault,overtemp,
 2. Envía cada línea a ThingsBoard.
 3. Si el envío es exitoso → borra el archivo.
 
-El parser acepta tanto las filas de 14 columnas del cargador como las de 20
-columnas del inversor.
+El parser acepta las filas de 14 columnas del cargador, las antiguas de 20
+columnas del inversor y las nuevas de 21 columnas con `ac_energy_wh`.
+
+Al actualizar desde la versión de 20 columnas, los archivos
+`*_inverter.csv` y `*_inverter.txt` existentes se renombran a
+`*.bak-<fecha>` para no mezclar cabeceras. Los `NO_*` antiguos de 20 columnas
+se pueden enviar manualmente antes de actualizar, o quedarán solo en el backup.
 
 ---
 
@@ -513,10 +518,21 @@ NOTB/NO_YYMM_IDMAC_inverter.txt
 Campos enviados a ThingsBoard:
 
 ```text
-dc_v, dc_i, dc_pwr, ac_v, ac_i, ac_pwr,
+dc_v, dc_i, dc_pwr, ac_v, ac_i, ac_pwr, ac_energy_wh,
 dev_temp_c, hs_temp_c, status_raw, status_input, status_load,
 running, fault, overtemp, qod
 ```
+
+`ac_energy_wh` es la energía entregada a la carga AC durante la ventana de 5
+minutos. Se calcula integrando `ac_pwr` con el tiempo real transcurrido entre
+lecturas:
+
+```text
+ac_energy_wh = suma(ac_pwr × Δt / 3600)
+```
+
+No es un contador acumulado del inversor. ThingsBoard puede sumar los valores
+de cada ventana para obtener la energía diaria o mensual.
 
 > **Limitación:** `Inversor.md` no documenta SOC ni contadores de energía kWh,
 > por lo que este perfil no los incluye. Tampoco se escriben bobinas ni

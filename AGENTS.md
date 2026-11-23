@@ -25,11 +25,12 @@ Two Python reader/sender scripts plus a systemd installer for EPEVER Modbus devi
 ## Device profiles / registers
 
 - `tracer`: input registers `0x3100`, 16 regs. CSV schema is the original 14 columns; filenames stay `YYMM_IDMAC.csv` / `NO_YYMM_IDMAC.txt`.
-- `inverter`: input registers `0x3108` (8 regs, DC/AC), `0x3111` (2 regs, temps), `0x3202` status, and discrete input `0x2000` overtemp. Do **not** read `0x3108` for 11 regs: it includes undocumented `0x3110` and may return illegal-address exceptions. CSV schema is 20 columns; filenames are `YYMM_IDMAC_inverter.csv` / `NO_YYMM_IDMAC_inverter.txt`.
-- Inverter fields: `dc_v`, `dc_i`, `dc_pwr`, `ac_v`, `ac_i`, `ac_pwr`, `dev_temp_c`, `hs_temp_c`, `status_raw`, `status_input`, `status_load`, `running`, `fault`, `overtemp`.
+- `inverter`: input registers `0x3108` (8 regs, DC/AC), `0x3111` (2 regs, temps), `0x3202` status, and discrete input `0x2000` overtemp. Do **not** read `0x3108` for 11 regs: it includes undocumented `0x3110` and may return illegal-address exceptions. CSV schema is 21 columns; filenames are `YYMM_IDMAC_inverter.csv` / `NO_YYMM_IDMAC_inverter.txt`.
+- Inverter fields: `dc_v`, `dc_i`, `dc_pwr`, `ac_v`, `ac_i`, `ac_pwr`, `ac_energy_wh`, `dev_temp_c`, `hs_temp_c`, `status_raw`, `status_input`, `status_load`, `running`, `fault`, `overtemp`.
+- `ac_energy_wh` is computed, not a Modbus register: integrate `ac_pwr` with elapsed monotonic time over each 5-minute window (`sum(ac_pwr * dt / 3600)`). It is per-window energy, not a lifetime counter.
 - Inverter status fields are last-value per window; the other fields are averaged. The 32-bit powers use low/high register order (`(high << 16) | low`).
 - `Inversor.md` does not document SOC, kWh counters, or load-output registers, so the inverter profile has none. It is read-only: no coil or holding-register writes.
-- `notb_to_tb.parse_line` supports both 14-column and 20-column rows; it skips malformed lines.
+- `notb_to_tb.parse_line` supports 14-column Tracer rows plus old 20-column and new 21-column inverter rows; it skips malformed lines.
 
 ## Environment quirks
 

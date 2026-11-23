@@ -33,11 +33,14 @@ TRACER_FIELDS = [
 
 INVERTER_FIELDS = [
     "dc_v", "dc_i", "dc_pwr",
-    "ac_v", "ac_i", "ac_pwr",
+    "ac_v", "ac_i", "ac_pwr", "ac_energy_wh",
     "dev_temp_c", "hs_temp_c",
     "status_raw", "status_input", "status_load",
     "running", "fault", "overtemp",
 ]
+
+# Campos calculados por el programa, no leídos directamente por Modbus.
+COMPUTED_FIELDS = {"ac_energy_wh"}
 
 PROFILE_FIELDS = {
     "tracer": TRACER_FIELDS,
@@ -74,6 +77,13 @@ def u32(low, high):
 
 def s16(value):
     return value - 0x10000 if value & 0x8000 else value
+
+
+def energy_increment_wh(power_w, elapsed_sec):
+    """Energía en Wh para un intervalo, a partir de potencia instantánea."""
+    if power_w is None or elapsed_sec <= 0:
+        return 0.0
+    return power_w * elapsed_sec / 3600.0
 
 
 # -----------------------------
@@ -349,6 +359,9 @@ def print_values(reader_cfg, values):
         f"timeout={reader_cfg['timeout_sec']}s"
     )
     for field in PROFILE_FIELDS[reader_cfg["device_type"]]:
+        if field in COMPUTED_FIELDS:
+            print(f"  {field}: (se calcula por ventana de 5 minutos)")
+            continue
         print(f"  {field}: {format_value(values.get(field))}")
 
 
@@ -381,6 +394,8 @@ def run_loop(reader_cfg):
     ok_count = 0
     total_count = 0
     current_slot = None
+    energy_wh = 0.0
+    last_loop_monotonic = None
 
     client = make_client(reader_cfg)
     print(f"Conectado: {device_type} (slave={reader_cfg['slave_id']})")
@@ -391,13 +406,22 @@ def run_loop(reader_cfg):
             now = datetime.now()
             slot_id = (now.day, now.hour, now.minute // log_interval_min)
 
+            loop_started = time.monotonic()
+            if last_loop_monotonic is None:
+                elapsed_sec = reader_cfg["read_interval_sec"]
+            else:
+                elapsed_sec = loop_started - last_loop_monotonic
+            last_loop_monotonic = loop_started
+
             if current_slot is None:
                 current_slot = slot_id
             elif slot_id != current_slot:
                 if ok_count > 0:
                     averages = {}
                     for field in fields:
-                        if field in LAST_VALUE_FIELDS:
+                        if field == "ac_energy_wh":
+                            averages[field] = energy_wh
+                        elif field in LAST_VALUE_FIELDS:
                             averages[field] = last_values[field]
                         elif counts[field]:
                             averages[field] = accumulators[field] / counts[field]
@@ -429,12 +453,21 @@ def run_loop(reader_cfg):
                 ok_count = 0
                 total_count = 0
                 current_slot = slot_id
+                energy_wh = 0.0
 
             total_count += 1
             values = read_sample(client, reader_cfg)
 
             if values:
+                if values.get("ac_pwr") is not None:
+                    energy_wh += energy_increment_wh(
+                        values["ac_pwr"], elapsed_sec
+                    )
+
                 for field in fields:
+                    if field in COMPUTED_FIELDS:
+                        continue
+
                     value = values.get(field)
                     if value is None:
                         continue
