@@ -61,10 +61,36 @@ def parse_line(line):
                 "qod": float(qod),
             }
 
-        elif len(parts) in (20, 21):
+        elif len(parts) in (20, 21, 22):
             ac_energy_wh = None
+            ac_energy_acum = None
 
-            if len(parts) == 21:
+            if len(parts) == 22:
+                (
+                    _,
+                    date_str,
+                    time_str,
+                    _mac,
+                    _device_type,
+                    dc_v,
+                    dc_i,
+                    dc_pwr,
+                    ac_v,
+                    ac_i,
+                    ac_pwr,
+                    ac_energy_wh,
+                    dev_temp_c,
+                    hs_temp_c,
+                    status_raw,
+                    status_input,
+                    status_load,
+                    running,
+                    fault,
+                    overtemp,
+                    ac_energy_acum,
+                    qod,
+                ) = parts
+            elif len(parts) == 21:
                 (
                     _,
                     date_str,
@@ -127,6 +153,10 @@ def parse_line(line):
             energy_value = optional_float(ac_energy_wh) if ac_energy_wh is not None else None
             if energy_value is not None:
                 data["ac_energy_wh"] = energy_value
+
+            acum_value = optional_float(ac_energy_acum) if ac_energy_acum is not None else None
+            if acum_value is not None:
+                data["ac_energy_acum"] = acum_value
 
             for key, raw in (
                 ("status_raw", status_raw),
@@ -202,7 +232,8 @@ def main():
 
         try:
             files = sorted(
-                f for f in os.listdir(NOTB_DIR) if f.startswith("NO_")
+                f for f in os.listdir(NOTB_DIR)
+                if f.startswith("NO_") and f.endswith(".txt")
             )
 
             for fname in files:

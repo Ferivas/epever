@@ -8,8 +8,10 @@ Perfil seleccionable mediante "device_type" en config_tb.json.
 
 import argparse
 import csv
+import json
 import logging
 import os
+import signal
 import sys
 import time
 from datetime import datetime
@@ -24,6 +26,8 @@ from epever_config import (
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATOS_DIR = os.path.join(BASE_DIR, "DATOS")
 NOTB_DIR = os.path.join(BASE_DIR, "NOTB")
+STATE_DIR = os.path.join(BASE_DIR, "state")
+ENERGY_STATE_FILE = os.path.join(STATE_DIR, "ac_energy_acum.json")
 
 TRACER_FIELDS = [
     "pv_v", "pv_i", "pv_pwr",
@@ -37,10 +41,11 @@ INVERTER_FIELDS = [
     "dev_temp_c", "hs_temp_c",
     "status_raw", "status_input", "status_load",
     "running", "fault", "overtemp",
+    "ac_energy_acum",
 ]
 
 # Campos calculados por el programa, no leídos directamente por Modbus.
-COMPUTED_FIELDS = {"ac_energy_wh"}
+COMPUTED_FIELDS = {"ac_energy_wh", "ac_energy_acum"}
 
 PROFILE_FIELDS = {
     "tracer": TRACER_FIELDS,
@@ -84,6 +89,52 @@ def energy_increment_wh(power_w, elapsed_sec):
     if power_w is None or elapsed_sec <= 0:
         return 0.0
     return power_w * elapsed_sec / 3600.0
+
+
+# -----------------------------
+# ENERGÍA ACUMULADA
+# -----------------------------
+def load_energy_acum():
+    """Carga el contador persistente de energía AC.
+
+    Si el archivo no existe, el contador arranca en cero. Si está corrupto,
+    avisa y arranca en cero para no impedir el arranque del servicio.
+    """
+    try:
+        with open(ENERGY_STATE_FILE, "r") as f:
+            data = json.load(f)
+        return float(data["ac_energy_acum"])
+    except FileNotFoundError:
+        return 0.0
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(
+            f"AVISO: no se pudo leer {ENERGY_STATE_FILE} ({e}); "
+            "el acumulado arranca en 0"
+        )
+        return 0.0
+
+
+def save_energy_acum(value):
+    """Guarda el contador de forma atómica (tmp + os.replace)."""
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = f"{ENERGY_STATE_FILE}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(
+                {
+                    "ac_energy_acum": round(value, 4),
+                    "updated": datetime.now().isoformat(timespec="seconds"),
+                },
+                f,
+            )
+            f.write("\n")
+        os.replace(tmp, ENERGY_STATE_FILE)
+    except OSError as e:
+        print(f"AVISO: no se pudo guardar {ENERGY_STATE_FILE}: {e}")
+
+
+def _handle_sigterm(_signum, _frame):
+    raise KeyboardInterrupt
 
 
 # -----------------------------
@@ -359,8 +410,17 @@ def print_values(reader_cfg, values):
         f"timeout={reader_cfg['timeout_sec']}s"
     )
     for field in PROFILE_FIELDS[reader_cfg["device_type"]]:
+        if field == "ac_energy_acum":
+            print(
+                f"  {field}: {format_value(load_energy_acum())} Wh "
+                "(acumulado persistente)"
+            )
+            continue
         if field in COMPUTED_FIELDS:
-            print(f"  {field}: (se calcula por ventana de 5 minutos)")
+            print(
+                f"  {field}: (se calcula por ventana de "
+                f"{reader_cfg['log_interval_min']} minutos)"
+            )
             continue
         print(f"  {field}: {format_value(values.get(field))}")
 
@@ -395,11 +455,17 @@ def run_loop(reader_cfg):
     total_count = 0
     current_slot = None
     energy_wh = 0.0
+    energy_acum = load_energy_acum()
     last_loop_monotonic = None
 
     client = make_client(reader_cfg)
     print(f"Conectado: {device_type} (slave={reader_cfg['slave_id']})")
     print(f"MAC RPi: {DEVICE_MAC}")
+    print(f"Energía AC acumulada: {format_value(energy_acum)} Wh")
+
+    # systemd para el servicio con SIGTERM; así se guarda el acumulado antes
+    # de salir en lugar de terminar sin ejecutar el bloque finally.
+    signal.signal(signal.SIGTERM, _handle_sigterm)
 
     try:
         while True:
@@ -421,6 +487,8 @@ def run_loop(reader_cfg):
                     for field in fields:
                         if field == "ac_energy_wh":
                             averages[field] = energy_wh
+                        elif field == "ac_energy_acum":
+                            averages[field] = energy_acum
                         elif field in LAST_VALUE_FIELDS:
                             averages[field] = last_values[field]
                         elif counts[field]:
@@ -439,6 +507,7 @@ def run_loop(reader_cfg):
                     row = build_row(now, reader_cfg, averages, qod)
                     write_csv(datos_file, row)
                     write_csv(notb_file, row)
+                    save_energy_acum(energy_acum)
 
                     print(
                         f"Promedio guardado ({ok_count}/{total_count}) "
@@ -460,9 +529,11 @@ def run_loop(reader_cfg):
 
             if values:
                 if values.get("ac_pwr") is not None:
-                    energy_wh += energy_increment_wh(
+                    increment_wh = energy_increment_wh(
                         values["ac_pwr"], elapsed_sec
                     )
+                    energy_wh += increment_wh
+                    energy_acum += increment_wh
 
                 for field in fields:
                     if field in COMPUTED_FIELDS:
@@ -487,6 +558,7 @@ def run_loop(reader_cfg):
     except KeyboardInterrupt:
         print("\nFinalizando")
     finally:
+        save_energy_acum(energy_acum)
         client.close()
 
 

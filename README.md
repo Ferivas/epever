@@ -343,11 +343,12 @@ Formato CSV del cargador (14 columnas):
 IDtrama,Fecha,Hora,IDMAC,pv_v,pv_i,pv_pwr,bat_v,bat_i,bat_pwr,load_v,load_i,load_pwr,qod
 ```
 
-Formato CSV del inversor (21 columnas):
+Formato CSV del inversor (22 columnas):
 
 ```text
 IDtrama,Fecha,Hora,IDMAC,device_type,dc_v,dc_i,dc_pwr,ac_v,ac_i,ac_pwr,ac_energy_wh,
-dev_temp_c,hs_temp_c,status_raw,status_input,status_load,running,fault,overtemp,qod
+dev_temp_c,hs_temp_c,status_raw,status_input,status_load,running,fault,overtemp,
+ac_energy_acum,qod
 ```
 
 ---
@@ -361,12 +362,13 @@ dev_temp_c,hs_temp_c,status_raw,status_input,status_load,running,fault,overtemp,
 3. Si el envío es exitoso → borra el archivo.
 
 El parser acepta las filas de 14 columnas del cargador, las antiguas de 20
-columnas del inversor y las nuevas de 21 columnas con `ac_energy_wh`.
+columnas del inversor, las de 21 columnas con `ac_energy_wh` y las actuales de
+22 columnas con `ac_energy_acum`.
 
-Al actualizar desde la versión de 20 columnas, los archivos
+Al actualizar desde la versión de 21 columnas, los archivos
 `*_inverter.csv` y `*_inverter.txt` existentes se renombran a
-`*.bak-<fecha>` para no mezclar cabeceras. Los `NO_*` antiguos de 20 columnas
-se pueden enviar manualmente antes de actualizar, o quedarán solo en el backup.
+`*.bak-<fecha>` para no mezclar cabeceras. Los backups no se reenvían ni se
+borran: solo se procesan los `NO_*.txt`.
 
 ---
 
@@ -513,6 +515,7 @@ esquemas:
 ```text
 DATOS/YYMM_IDMAC_inverter.csv
 NOTB/NO_YYMM_IDMAC_inverter.txt
+state/ac_energy_acum.json
 ```
 
 Campos enviados a ThingsBoard:
@@ -520,7 +523,7 @@ Campos enviados a ThingsBoard:
 ```text
 dc_v, dc_i, dc_pwr, ac_v, ac_i, ac_pwr, ac_energy_wh,
 dev_temp_c, hs_temp_c, status_raw, status_input, status_load,
-running, fault, overtemp, qod
+running, fault, overtemp, ac_energy_acum, qod
 ```
 
 `ac_energy_wh` es la energía entregada a la carga AC durante la ventana de 5
@@ -533,6 +536,19 @@ ac_energy_wh = suma(ac_pwr × Δt / 3600)
 
 No es un contador acumulado del inversor. ThingsBoard puede sumar los valores
 de cada ventana para obtener la energía diaria o mensual.
+
+`ac_energy_acum` es el contador acumulado en Wh. Se le suma el mismo incremento
+en cada lectura (cada `read_interval_sec`) y **no se reinicia** al cerrar la
+ventana, así que crece de forma indefinida:
+
+```text
+ac_energy_acum += ac_pwr × Δt / 3600
+```
+
+El valor se guarda en `state/ac_energy_acum.json` al cerrar cada ventana y al
+detener el servicio, por lo que sobrevive a reinicios. Para reiniciar el
+contador basta con borrar ese archivo; si está corrupto, el servicio arranca en
+0 y muestra un aviso.
 
 > **Limitación:** `Inversor.md` no documenta SOC ni contadores de energía kWh,
 > por lo que este perfil no los incluye. Tampoco se escriben bobinas ni

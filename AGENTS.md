@@ -9,7 +9,7 @@ Two Python reader/sender scripts plus a systemd installer for EPEVER Modbus devi
 - `epever_config.py` — shared config defaults, migration, and validation. Both scripts import it.
 - `install.sh` — root installer: apt packages, `venv/`, UART setup, `config_tb.json`, and both systemd units.
 - `Inversor.md` — source register map for the IP4000-41-Plus inverter.
-- Scripts resolve paths from `__file__` (`BASE_DIR`), so `DATOS/` and `NOTB/` live next to the scripts.
+- Scripts resolve paths from `__file__` (`BASE_DIR`), so `DATOS/`, `NOTB/` and `state/` live next to the scripts.
 
 ## Config and startup guards
 
@@ -25,12 +25,14 @@ Two Python reader/sender scripts plus a systemd installer for EPEVER Modbus devi
 ## Device profiles / registers
 
 - `tracer`: input registers `0x3100`, 16 regs. CSV schema is the original 14 columns; filenames stay `YYMM_IDMAC.csv` / `NO_YYMM_IDMAC.txt`.
-- `inverter`: input registers `0x3108` (8 regs, DC/AC), `0x3111` (2 regs, temps), `0x3202` status, and discrete input `0x2000` overtemp. Do **not** read `0x3108` for 11 regs: it includes undocumented `0x3110` and may return illegal-address exceptions. CSV schema is 21 columns; filenames are `YYMM_IDMAC_inverter.csv` / `NO_YYMM_IDMAC_inverter.txt`.
-- Inverter fields: `dc_v`, `dc_i`, `dc_pwr`, `ac_v`, `ac_i`, `ac_pwr`, `ac_energy_wh`, `dev_temp_c`, `hs_temp_c`, `status_raw`, `status_input`, `status_load`, `running`, `fault`, `overtemp`.
+- `inverter`: input registers `0x3108` (8 regs, DC/AC), `0x3111` (2 regs, temps), `0x3202` status, and discrete input `0x2000` overtemp. Do **not** read `0x3108` for 11 regs: it includes undocumented `0x3110` and may return illegal-address exceptions. CSV schema is 22 columns; filenames are `YYMM_IDMAC_inverter.csv` / `NO_YYMM_IDMAC_inverter.txt`.
+- Inverter fields: `dc_v`, `dc_i`, `dc_pwr`, `ac_v`, `ac_i`, `ac_pwr`, `ac_energy_wh`, `dev_temp_c`, `hs_temp_c`, `status_raw`, `status_input`, `status_load`, `running`, `fault`, `overtemp`, `ac_energy_acum`.
 - `ac_energy_wh` is computed, not a Modbus register: integrate `ac_pwr` with elapsed monotonic time over each 5-minute window (`sum(ac_pwr * dt / 3600)`). It is per-window energy, not a lifetime counter.
+- `ac_energy_acum` is the lifetime counter in Wh: the same `ac_pwr * dt / 3600` increments are added to it on every read (`read_interval_sec`), and it is never reset per window. It is persisted in `state/ac_energy_acum.json` (atomic write via `tmp` + `os.replace`) at every window close and on SIGTERM, so it survives service restarts. Delete that file to reset the counter. If the file is missing or corrupt, the counter starts at 0 and only prints an `AVISO`.
+- Adding a CSV column changes the header, so `write_header_if_needed` renames the current month's `DATOS/` and `NOTB/` files to `.bak-<timestamp>` and starts new ones. `notb_to_tb.py` only processes `NO_*.txt`, so those backups are neither re-sent nor deleted.
 - Inverter status fields are last-value per window; the other fields are averaged. The 32-bit powers use low/high register order (`(high << 16) | low`).
 - `Inversor.md` does not document SOC, kWh counters, or load-output registers, so the inverter profile has none. It is read-only: no coil or holding-register writes.
-- `notb_to_tb.parse_line` supports 14-column Tracer rows plus old 20-column and new 21-column inverter rows; it skips malformed lines.
+- `notb_to_tb.parse_line` supports 14-column Tracer rows plus old 20-column and 21-column inverter rows; it also accepts the current 22-column rows with `ac_energy_acum`, and skips malformed lines.
 
 ## Environment quirks
 
